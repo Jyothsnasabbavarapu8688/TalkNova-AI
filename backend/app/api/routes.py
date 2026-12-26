@@ -1,0 +1,630 @@
+import logging
+import os
+import re
+import uuid
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.config.settings import settings
+from backend.app.database import crud
+from backend.app.database.session import get_db
+from backend.app.models.evaluation import (
+    DailyPracticeCompletionModel,
+    EvaluationModel,
+    PracticeGoalModel,
+)
+from backend.app.schemas.evaluation import (
+    AnalyzeRequest,
+    DeleteResponse,
+    GoalCreateRequest,
+    GoalUpdateRequest,
+    HealthResponse,
+    HistoryListResponse,
+    SettingsUpdateRequest,
+    UploadResponse,
+)
+from backend.app.services.analytics import compute_analytics_summary
+from backend.app.services.audio_analysis import analyze_audio_acoustics
+from backend.app.services.learning import compute_learning_progress
+from backend.app.services.llm import generate_coach_feedback, get_gemini_api_key
+from backend.app.services.pdf import build_evaluation_pdf
+from backend.app.services.practice import (
+    evaluate_answer_content,
+    get_daily_topic,
+    get_interview_questions,
+    get_presentation_topics,
+)
+from backend.app.services.scorer import score_speech
+from backend.app.services.speech import transcribe_audio
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg", ".webm"}
+MAX_FILENAME_LENGTH = 100
+MAX_FILE_SIZE = settings.MAX_CONTENT_LENGTH
+
+ALLOWED_MIME_TYPES = {
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/x-pn-wav",
+    "audio/mpeg", "audio/mp3",
+    "audio/x-m4a", "audio/m4a", "audio/mp4",
+    "audio/ogg", "audio/x-ogg", "application/ogg",
+    "audio/webm", "video/webm", "audio/x-webm",
+    "application/octet-stream",  # Some browsers/clients omit audio mime on valid extensions
+}
+
+
+def _safe_resolve_upload(file_id: str) -> Optional[str]:
+    """Resolves a strict hex UUID file_id inside AUDIO_UPLOAD_DIR preventing path traversal."""
+    if not re.fullmatch(r"[a-fA-F0-9]{8,64}", file_id):
+        return None
+    upload_dir = os.path.abspath(settings.AUDIO_UPLOAD_DIR)
+    if not os.path.isdir(upload_dir):
+        return None
+    for entry in os.listdir(upload_dir):
+        stem, ext = os.path.splitext(entry)
+        if stem == file_id and ext.lower() in ALLOWED_EXTENSIONS:
+            full_path = os.path.abspath(os.path.join(upload_dir, entry))
+            if os.path.commonpath([upload_dir, full_path]) == upload_dir and os.path.isfile(full_path):
+                return full_path
+    return None
+
+
+def _safe_remove_file(filepath: Optional[str]) -> bool:
+    if not filepath:
+        return False
+    try:
+        upload_dir = os.path.abspath(settings.AUDIO_UPLOAD_DIR)
+        resolved = os.path.abspath(filepath)
+        if os.path.commonpath([upload_dir, resolved]) == upload_dir and os.path.isfile(resolved):
+            os.remove(resolved)
+            return True
+    except Exception as exc:
+        logger.warning("Failed removing audio file '%s': %s", filepath, exc)
+    return False
+
+
+def _parse_iso_date(value: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    if not value or not value.strip():
+        return None
+    raw = value.strip()
+    try:
+        if len(raw) == 10:
+            d = date.fromisoformat(raw)
+            return datetime(d.year, d.month, d.day, 23, 59, 59) if end_of_day else datetime(d.year, d.month, d.day, 0, 0, 0)
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid date format: '{raw}'. Use YYYY-MM-DD.")
+
+
+# --------------------------------------------------------------------------
+# SYSTEM & HEALTH
+# --------------------------------------------------------------------------
+
+@router.get("/", response_model=HealthResponse)
+async def api_root(db: AsyncSession = Depends(get_db)):
+    return await get_health(db)
+
+
+@router.get("/health", response_model=HealthResponse)
+async def get_health(db: AsyncSession = Depends(get_db)):
+    try:
+        await db.execute(text("SELECT 1"))
+        db_status = "healthy"
+    except Exception as exc:
+        logger.error("Database health check failed: %s", exc)
+        db_status = "unhealthy"
+    return HealthResponse(
+        status="online" if db_status == "healthy" else "degraded",
+        database=db_status,
+        app_name=settings.APP_NAME,
+        version=settings.APP_VERSION,
+        environment=settings.APP_ENV,
+        gemini_configured=bool(get_gemini_api_key()),
+        whisper_model=settings.WHISPER_MODEL_NAME,
+    )
+
+
+# --------------------------------------------------------------------------
+# AUDIO UPLOAD & UNIFIED SPEECH EVALUATION PIPELINE
+# --------------------------------------------------------------------------
+
+@router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
+async def upload_audio(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing filename. Please provide a valid audio file.")
+    if len(file.filename) > MAX_FILENAME_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Filename exceeds maximum length limit of {MAX_FILENAME_LENGTH} characters.",
+        )
+
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported audio format: '{ext}'. Supported formats: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+        )
+
+    # Strip optional codecs suffix e.g. "audio/webm;codecs=opus"
+    base_mime = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if base_mime not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid MIME type: '{file.content_type}'. Upload a valid audio file.",
+        )
+
+    upload_dir = settings.AUDIO_UPLOAD_DIR
+    os.makedirs(upload_dir, exist_ok=True)
+    file_id = uuid.uuid4().hex
+    dest_path = os.path.join(upload_dir, f"{file_id}{ext}")
+
+    total_bytes = 0
+    try:
+        with open(dest_path, "wb") as out:
+            while chunk := await file.read(65536):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_SIZE:
+                    out.close()
+                    _safe_remove_file(dest_path)
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds maximum size limit of {MAX_FILE_SIZE // (1024 * 1024)}MB.",
+                    )
+                out.write(chunk)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _safe_remove_file(dest_path)
+        logger.error("Failed persisting upload: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed saving uploaded audio file.")
+
+    if total_bytes == 0:
+        _safe_remove_file(dest_path)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty file uploaded. Please supply valid audio.")
+    if total_bytes < 100:
+        _safe_remove_file(dest_path)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupted audio file. Audio header is incomplete.")
+
+    return UploadResponse(
+        status="uploaded",
+        file_id=file_id,
+        filename=os.path.basename(file.filename),
+        file_size_bytes=total_bytes,
+    )
+
+
+@router.post("/analyze")
+async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
+    """
+    Unified analysis pipeline used by all 4 practice modes:
+    1. STT transcription (Whisper)
+    2. Acoustic signal analysis (Librosa)
+    3. Deterministic 5-pillar scoring (Fluency, Clarity, Vocabulary, Delivery, Grammar)
+    4. Separate content-structure evaluation for structured modes
+    5. Structured Gemini AI coaching (with honest grounded fallback)
+    6. Database persistence + optional audio retention
+    """
+    target_file = _safe_resolve_upload(request.file_id)
+    if not target_file:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Uploaded audio file was not found. Please upload or record again.",
+        )
+
+    user_cfg = await crud.get_or_create_settings(db)
+    retain_audio = user_cfg.retain_audio if request.retain_audio is None else bool(request.retain_audio)
+
+    # 1. Acoustic analysis (direct waveform inspection)
+    acoustic_data = analyze_audio_acoustics(target_file)
+
+    # 2. Whisper STT transcription
+    try:
+        stt_result = transcribe_audio(target_file, language=request.language)
+    except ValueError as exc:
+        if not retain_audio:
+            _safe_remove_file(target_file)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        logger.error("Transcription failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Audio transcription failed.")
+
+    transcript = stt_result["transcript"]
+    duration = float(stt_result["duration"] or acoustic_data.get("durationSeconds") or 0.0)
+    segments = stt_result.get("segments", [])
+
+    # 3. Deterministic 5-pillar scoring
+    scored = score_speech(
+        transcript=transcript,
+        duration_seconds=duration,
+        acoustic=acoustic_data,
+        segments=segments,
+    )
+
+    # 4. Separate content quality check (for Interview, Presentation, Daily)
+    content_feedback = evaluate_answer_content(
+        transcript=transcript,
+        practice_mode=request.practice_mode,
+        prompt_text=request.prompt_text or request.topic,
+        target_duration_seconds=request.target_duration_seconds,
+        actual_duration_seconds=duration,
+        expected_keywords=request.expected_keywords,
+    )
+    content_score = content_feedback["contentScore"] if content_feedback else None
+
+    # 5. Structured AI coaching (Gemini with honest fallback)
+    ai_feedback = await generate_coach_feedback(
+        transcript=transcript,
+        scores={
+            "fluency": scored["fluency"],
+            "clarity": scored["clarity"],
+            "vocabulary": scored["vocabulary"],
+            "delivery": scored["delivery"] if acoustic_data.get("measured") else None,
+            "grammar": scored["grammar"],
+            "overall": scored["overall"],
+        },
+        category=scored["category"],
+        metrics=scored["metrics"],
+        practice_mode=request.practice_mode,
+        prompt_text=request.prompt_text or request.topic,
+        content_feedback=content_feedback,
+        api_key=settings.GEMINI_API_KEY,
+    )
+
+    # 6. Persist evaluation
+    eval_id = str(uuid.uuid4())
+    kept_filepath = target_file if retain_audio else None
+    if not retain_audio:
+        _safe_remove_file(target_file)
+
+    db_eval = EvaluationModel(
+        id=eval_id,
+        practice_mode=request.practice_mode,
+        prompt_category=request.prompt_category,
+        prompt_text=request.prompt_text,
+        topic=request.topic or (request.prompt_text[:120] if request.prompt_text else None),
+        target_duration_seconds=request.target_duration_seconds,
+        audio_filename=os.path.basename(target_file),
+        audio_filepath=kept_filepath,
+        audio_retained=retain_audio,
+        duration_seconds=duration,
+        word_count=scored["wordCount"],
+        words_per_minute=scored["wpm"],
+        filler_word_count=scored["fillerCount"],
+        pause_count=scored["pauseCount"],
+        transcript=transcript,
+        overall_score=scored["overall"],
+        fluency_score=scored["fluency"],
+        clarity_score=scored["clarity"],
+        vocabulary_score=scored["vocabulary"],
+        confidence_score=scored["confidence"],
+        delivery_score=scored["delivery"],
+        grammar_score=scored["grammar"],
+        pronunciation_score=scored["pronunciation"],
+        content_score=content_score,
+        ai_source=ai_feedback["ai_source"],
+        summary=ai_feedback["summary"],
+        detected_language=stt_result["language"],
+        performance_category=scored["category"],
+    )
+    db_eval.strengths = ai_feedback["strengths"]
+    db_eval.improvements = ai_feedback["improvements"]
+    db_eval.suggestions = ai_feedback["suggestions"]
+    db_eval.metrics = scored["metrics"]
+    db_eval.acoustic = acoustic_data
+    db_eval.coaching = ai_feedback
+    db_eval.content_feedback = content_feedback or {}
+    db_eval.weaknesses = scored["weaknesses"]
+
+    await crud.create_evaluation(db, db_eval)
+
+    # Track daily practice completion automatically
+    if request.practice_mode == "daily":
+        completion = DailyPracticeCompletionModel(
+            id=str(uuid.uuid4()),
+            practice_date=date.today().isoformat(),
+            topic_id=request.topic_id or "custom_daily",
+            topic_title=request.topic or (request.prompt_text[:120] if request.prompt_text else "Daily Practice"),
+            category=request.prompt_category or "Daily",
+            target_duration_seconds=request.target_duration_seconds or user_cfg.default_daily_duration_seconds,
+            actual_duration_seconds=duration,
+            evaluation_id=eval_id,
+            overall_score=scored["overall"],
+        )
+        await crud.create_daily_completion(db, completion)
+
+    await db.commit()
+
+    payload = db_eval.to_dict(include_audio_available=bool(kept_filepath and os.path.isfile(kept_filepath)))
+    # Include legacy flat aliases for seamless compatibility with existing tests/clients
+    payload.update({
+        "fluency_score": scored["fluency"],
+        "clarity_score": scored["clarity"],
+        "vocabulary_score": scored["vocabulary"],
+        "delivery_score": scored["delivery"],
+        "grammar_score": scored["grammar"],
+        "confidence_score": scored["confidence"],
+        "overall_score": scored["overall"],
+        "strengths": ai_feedback["strengths"],
+        "improvements": ai_feedback["improvements"],
+        "suggestions": ai_feedback["suggestions"],
+        "summary": ai_feedback["summary"],
+        "ai_notice": ai_feedback.get("ai_notice", ""),
+    })
+    return payload
+
+
+# --------------------------------------------------------------------------
+# PRACTICE MODES ENDPOINTS
+# --------------------------------------------------------------------------
+
+@router.get("/practice/interview/questions")
+async def list_interview_questions(category: Optional[str] = Query(None)):
+    return {"questions": get_interview_questions(category)}
+
+
+@router.get("/practice/presentation/topics")
+async def list_presentation_topics():
+    return {"topics": get_presentation_topics()}
+
+
+@router.get("/practice/daily/topic")
+async def fetch_daily_topic(
+    mode: str = Query("daily", pattern=r"^(daily|random)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    evals = await crud.get_all_evaluations(db)
+    goals = await crud.list_goals(db)
+    completions = await crud.list_daily_completions(db, limit=30)
+    progress = compute_learning_progress(evals, goals, completions)
+    weak_keys = [w["key"] for w in progress.get("recurringWeaknesses", [])[:3]]
+    topic = get_daily_topic(mode=mode, target_weaknesses=weak_keys or None)
+    return {
+        "topic": topic,
+        "streakDays": progress.get("currentStreakDays", 0),
+        "recentCompletions": [c.to_dict() for c in completions[:10]],
+    }
+
+
+@router.get("/practice/daily/completions")
+async def get_daily_completions(db: AsyncSession = Depends(get_db)):
+    items = await crud.list_daily_completions(db, limit=60)
+    return {"completions": [c.to_dict() for c in items]}
+
+
+# --------------------------------------------------------------------------
+# ANALYTICS & PERSONALIZED LEARNING
+# --------------------------------------------------------------------------
+
+@router.get("/analytics/summary")
+async def get_analytics_summary(db: AsyncSession = Depends(get_db)):
+    evals = await crud.get_all_evaluations(db)
+    return compute_analytics_summary(evals)
+
+
+@router.get("/learning/progress")
+async def get_learning_progress(db: AsyncSession = Depends(get_db)):
+    evals = await crud.get_all_evaluations(db)
+    goals = await crud.list_goals(db)
+    completions = await crud.list_daily_completions(db, limit=60)
+    return compute_learning_progress(evals, goals, completions)
+
+
+@router.post("/learning/goals", status_code=status.HTTP_201_CREATED)
+async def create_practice_goal(payload: GoalCreateRequest, db: AsyncSession = Depends(get_db)):
+    goal = PracticeGoalModel(
+        id=str(uuid.uuid4()),
+        title=payload.title.strip(),
+        metric=payload.metric,
+        target_value=payload.target_value,
+        baseline_value=payload.baseline_value,
+        source=payload.source,
+        status="active",
+    )
+    await crud.create_goal(db, goal)
+    await db.commit()
+    return goal.to_dict()
+
+
+@router.patch("/learning/goals/{goal_id}")
+async def update_practice_goal(goal_id: str, payload: GoalUpdateRequest, db: AsyncSession = Depends(get_db)):
+    goal = await crud.get_goal_by_id(db, goal_id)
+    if not goal:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found.")
+    goal.status = payload.status
+    if payload.status == "achieved":
+        goal.achieved_at = datetime.utcnow()
+    await db.commit()
+    return goal.to_dict()
+
+
+@router.delete("/learning/goals/{goal_id}", response_model=DeleteResponse)
+async def remove_practice_goal(goal_id: str, db: AsyncSession = Depends(get_db)):
+    deleted = await crud.delete_goal(db, goal_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Goal not found.")
+    await db.commit()
+    return DeleteResponse(status="deleted", message="Goal removed successfully.")
+
+
+# --------------------------------------------------------------------------
+# EVALUATION HISTORY, COMPARISON, AUDIO PLAYBACK & PDF REPORTS
+# --------------------------------------------------------------------------
+
+@router.get("/history", response_model=List[Dict[str, Any]])
+async def get_history_legacy(
+    search: Optional[str] = Query(None),
+    practice_mode: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    sort_by: str = Query("newest"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns filtered evaluation list (array format preserved for legacy compatibility)."""
+    rows, _ = await crud.get_evaluations(
+        db,
+        search=search,
+        practice_mode=practice_mode,
+        date_from=_parse_iso_date(date_from, end_of_day=False),
+        date_to=_parse_iso_date(date_to, end_of_day=True),
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+    )
+    return [r.to_dict() for r in rows]
+
+
+@router.get("/history/paged", response_model=HistoryListResponse)
+async def get_history_paged(
+    search: Optional[str] = Query(None),
+    practice_mode: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    sort_by: str = Query("newest"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(12, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    rows, total = await crud.get_evaluations(
+        db,
+        search=search,
+        practice_mode=practice_mode,
+        date_from=_parse_iso_date(date_from, end_of_day=False),
+        date_to=_parse_iso_date(date_to, end_of_day=True),
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+    )
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return HistoryListResponse(
+        items=[r.to_dict() for r in rows],
+        total=total,
+        page=page,
+        pageSize=page_size,
+        totalPages=total_pages,
+    )
+
+
+@router.get("/evaluations/compare")
+async def compare_evaluations(
+    id_a: str = Query(...),
+    id_b: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    ea = await crud.get_evaluation_by_id(db, id_a)
+    eb = await crud.get_evaluation_by_id(db, id_b)
+    if not ea or not eb:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="One or both evaluations were not found.")
+    da, db_dict = ea.to_dict(), eb.to_dict()
+    deltas = {
+        k: db_dict["scores"][k] - da["scores"][k]
+        for k in ("overall", "fluency", "clarity", "vocabulary", "delivery", "grammar")
+    }
+    deltas["wpm"] = db_dict["wpm"] - da["wpm"]
+    deltas["fillerCount"] = db_dict["fillerCount"] - da["fillerCount"]
+    return {"base": da, "target": db_dict, "deltas": deltas}
+
+
+@router.get("/report/{eval_id}")
+async def get_report(eval_id: str, db: AsyncSession = Depends(get_db)):
+    db_eval = await crud.get_evaluation_by_id(db, eval_id)
+    if not db_eval:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Speech report '{eval_id}' not found.")
+    return db_eval.to_dict()
+
+
+@router.get("/audio/{eval_id}")
+async def stream_evaluation_audio(eval_id: str, db: AsyncSession = Depends(get_db)):
+    db_eval = await crud.get_evaluation_by_id(db, eval_id)
+    if not db_eval or not db_eval.audio_retained or not db_eval.audio_filepath:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio recording is not retained for this evaluation.")
+    upload_dir = os.path.abspath(settings.AUDIO_UPLOAD_DIR)
+    resolved = os.path.abspath(db_eval.audio_filepath)
+    if os.path.commonpath([upload_dir, resolved]) != upload_dir or not os.path.isfile(resolved):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored audio file is no longer available.")
+    return FileResponse(resolved, filename=db_eval.audio_filename or os.path.basename(resolved))
+
+
+@router.delete("/history/{eval_id}", response_model=DeleteResponse)
+async def delete_history_item(eval_id: str, db: AsyncSession = Depends(get_db)):
+    removed = await crud.delete_evaluation(db, eval_id)
+    if not removed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Evaluation '{eval_id}' not found.")
+    audio_deleted = _safe_remove_file(removed.audio_filepath)
+    await db.commit()
+    return DeleteResponse(
+        status="deleted",
+        message="Evaluation record deleted successfully.",
+        audio_deleted=audio_deleted,
+    )
+
+
+@router.get("/report/{eval_id}/pdf")
+async def download_report_pdf(eval_id: str, db: AsyncSession = Depends(get_db)):
+    db_eval = await crud.get_evaluation_by_id(db, eval_id)
+    if not db_eval:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Evaluation '{eval_id}' not found.")
+
+    eval_data = db_eval.to_dict()
+    all_evals = await crud.get_all_evaluations(db)
+    summary = compute_analytics_summary(all_evals)
+    pdf_buffer = build_evaluation_pdf(eval_data, historical_context=summary)
+    filename = f"TalkNova_Report_{eval_id[:8]}.pdf"
+    return StreamingResponse(
+        pdf_buffer,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# --------------------------------------------------------------------------
+# SETTINGS
+# --------------------------------------------------------------------------
+
+@router.get("/settings")
+async def get_user_settings(db: AsyncSession = Depends(get_db)):
+    cfg = await crud.get_or_create_settings(db)
+    await db.commit()
+    return {
+        "preferences": cfg.to_dict(),
+        "system": {
+            "appName": settings.APP_NAME,
+            "version": settings.APP_VERSION,
+            "environment": settings.APP_ENV,
+            "whisperModel": settings.WHISPER_MODEL_NAME,
+            "geminiConfigured": bool(get_gemini_api_key()),
+            "geminiModel": settings.GEMINI_MODEL,
+            "maxUploadMb": MAX_FILE_SIZE // (1024 * 1024),
+            "scoringWeights": settings.scoring_weights,
+            "databaseBackend": "SQLite" if settings.async_database_url.startswith("sqlite") else "PostgreSQL",
+        },
+    }
+
+
+@router.put("/settings")
+async def update_user_settings(payload: SettingsUpdateRequest, db: AsyncSession = Depends(get_db)):
+    cfg = await crud.get_or_create_settings(db)
+    if payload.displayName is not None:
+        cfg.display_name = payload.displayName.strip()
+    if payload.defaultLanguage is not None:
+        cfg.default_language = payload.defaultLanguage.strip().lower()
+    if payload.defaultDailyDurationSeconds is not None:
+        cfg.default_daily_duration_seconds = payload.defaultDailyDurationSeconds
+    if payload.retainAudio is not None:
+        cfg.retain_audio = payload.retainAudio
+    if payload.targetOverallScore is not None:
+        cfg.target_overall_score = payload.targetOverallScore
+    if payload.targetWpmMin is not None:
+        cfg.target_wpm_min = payload.targetWpmMin
+    if payload.targetWpmMax is not None:
+        cfg.target_wpm_max = max(payload.targetWpmMax, cfg.target_wpm_min + 10)
+    if payload.weeklyPracticeGoal is not None:
+        cfg.weekly_practice_goal = payload.weeklyPracticeGoal
+    await db.commit()
+    return {"status": "updated", "preferences": cfg.to_dict()}
