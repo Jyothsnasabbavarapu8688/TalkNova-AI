@@ -1,5 +1,7 @@
 # TalkNova AI
 
+**Live Demo:** [https://talknova-ai.onrender.com](https://talknova-ai.onrender.com)
+
 TalkNova AI is an AI-powered speech intelligence and communication coaching platform that helps users analyze their speaking skills, practice different communication scenarios, and track their improvement over time.
 
 It combines speech recognition, audio analysis, deterministic scoring, and AI-generated coaching feedback to provide actionable insights into spoken communication.
