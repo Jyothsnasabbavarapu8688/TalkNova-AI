@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, status
@@ -23,7 +24,7 @@ async def lifespan(app: FastAPI):
     if settings.PRELOAD_WHISPER:
         try:
             from backend.app.services.speech import load_whisper_model
-            load_whisper_model()
+            await asyncio.to_thread(load_whisper_model)
         except Exception as exc:
             logger.warning("Whisper preload skipped (lazy load will be used): %s", exc)
     else:

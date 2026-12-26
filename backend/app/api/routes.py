@@ -1,6 +1,8 @@
+import asyncio
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
@@ -28,7 +30,7 @@ from backend.app.schemas.evaluation import (
     UploadResponse,
 )
 from backend.app.services.analytics import compute_analytics_summary
-from backend.app.services.audio_analysis import analyze_audio_acoustics
+from backend.app.services.audio_analysis import analyze_audio_acoustics, load_mono_audio
 from backend.app.services.learning import compute_learning_progress
 from backend.app.services.llm import generate_coach_feedback, get_gemini_api_key
 from backend.app.services.pdf import build_evaluation_pdf
@@ -202,13 +204,15 @@ async def upload_audio(file: UploadFile = File(...)):
 async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
     """
     Unified analysis pipeline used by all 4 practice modes:
-    1. STT transcription (Whisper)
-    2. Acoustic signal analysis (Librosa)
-    3. Deterministic 5-pillar scoring (Fluency, Clarity, Vocabulary, Delivery, Grammar)
-    4. Separate content-structure evaluation for structured modes
-    5. Structured Gemini AI coaching (with honest grounded fallback)
-    6. Database persistence + optional audio retention
+    1. Single audio decode (shared waveform across acoustics + STT)
+    2. Acoustic signal analysis (offloaded off event loop)
+    3. Whisper STT transcription (cached singleton, offloaded off event loop)
+    4. Deterministic 5-pillar scoring
+    5. Separate content-structure evaluation for structured modes
+    6. Structured Gemini AI coaching (with honest grounded fallback)
+    7. Database persistence + optional audio retention
     """
+    t_total_start = time.perf_counter()
     target_file = _safe_resolve_upload(request.file_id)
     if not target_file:
         raise HTTPException(
@@ -219,33 +223,52 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
     user_cfg = await crud.get_or_create_settings(db)
     retain_audio = user_cfg.retain_audio if request.retain_audio is None else bool(request.retain_audio)
 
-    # 1. Acoustic analysis (direct waveform inspection)
-    acoustic_data = analyze_audio_acoustics(target_file)
-
-    # 2. Whisper STT transcription
+    # 1. Single audio decode (shared waveform — eliminates duplicate FFmpeg subprocesses)
+    t0 = time.perf_counter()
     try:
-        stt_result = transcribe_audio(target_file, language=request.language)
+        preloaded_audio = await asyncio.to_thread(load_mono_audio, target_file, 16000)
     except ValueError as exc:
         if not retain_audio:
             _safe_remove_file(target_file)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except Exception as exc:
-        logger.error("Transcription failed: %s", exc, exc_info=True)
+        logger.warning("Audio decode failed for file_id=%s: %s", request.file_id[:8], exc)
+        if not retain_audio:
+            _safe_remove_file(target_file)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupted or unsupported audio file.")
+    decode_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+    # 2. Acoustic analysis & 3. Whisper STT run concurrently off the asyncio event loop reusing decoded waveform
+    def _timed_call(fn, *args):
+        ts = time.perf_counter()
+        out = fn(*args)
+        return out, round((time.perf_counter() - ts) * 1000, 1)
+
+    t_media0 = time.perf_counter()
+    try:
+        (acoustic_data, acoustic_ms), (stt_result, transcription_ms) = await asyncio.gather(
+            asyncio.to_thread(_timed_call, analyze_audio_acoustics, target_file, preloaded_audio),
+            asyncio.to_thread(_timed_call, transcribe_audio, target_file, request.language, preloaded_audio),
+        )
+    except ValueError as exc:
+        if not retain_audio:
+            _safe_remove_file(target_file)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        logger.error("Transcription failed for file_id=%s: %s", request.file_id[:8], exc, exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Audio transcription failed.")
+    parallel_media_ms = round((time.perf_counter() - t_media0) * 1000, 1)
 
     transcript = stt_result["transcript"]
     duration = float(stt_result["duration"] or acoustic_data.get("durationSeconds") or 0.0)
     segments = stt_result.get("segments", [])
 
-    # 3. Deterministic 5-pillar scoring
-    scored = score_speech(
-        transcript=transcript,
-        duration_seconds=duration,
-        acoustic=acoustic_data,
-        segments=segments,
-    )
+    # 4. Deterministic 5-pillar scoring (fast, offloaded safely)
+    t0 = time.perf_counter()
+    scored = await asyncio.to_thread(score_speech, transcript, duration, acoustic_data, segments)
+    scoring_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    # 4. Separate content quality check (for Interview, Presentation, Daily)
+    # 5. Separate content quality check (for Interview, Presentation, Daily)
     content_feedback = evaluate_answer_content(
         transcript=transcript,
         practice_mode=request.practice_mode,
@@ -256,7 +279,8 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
     )
     content_score = content_feedback["contentScore"] if content_feedback else None
 
-    # 5. Structured AI coaching (Gemini with honest fallback)
+    # 6. Structured AI coaching (Gemini with honest fallback)
+    t0 = time.perf_counter()
     ai_feedback = await generate_coach_feedback(
         transcript=transcript,
         scores={
@@ -274,8 +298,10 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
         content_feedback=content_feedback,
         api_key=settings.GEMINI_API_KEY,
     )
+    coaching_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    # 6. Persist evaluation
+    # 7. Persist evaluation
+    t0 = time.perf_counter()
     eval_id = str(uuid.uuid4())
     kept_filepath = target_file if retain_audio else None
     if not retain_audio:
@@ -322,7 +348,6 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
 
     await crud.create_evaluation(db, db_eval)
 
-    # Track daily practice completion automatically
     if request.practice_mode == "daily":
         completion = DailyPracticeCompletionModel(
             id=str(uuid.uuid4()),
@@ -338,9 +363,28 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
         await crud.create_daily_completion(db, completion)
 
     await db.commit()
+    persistence_ms = round((time.perf_counter() - t0) * 1000, 1)
+    total_ms = round((time.perf_counter() - t_total_start) * 1000, 1)
+
+    # Structured performance log (zero API keys, zero transcript text)
+    logger.info(
+        "Evaluation timings mode=%s engine=%s dur=%.1fs words=%d decode=%.1fms acoustic=%.1fms stt=%.1fms media=%.1fms score=%.1fms coach=%.1fms(%s) db=%.1fms total=%.1fms",
+        request.practice_mode,
+        stt_result.get("engine", "unknown"),
+        duration,
+        scored["wordCount"],
+        decode_ms,
+        acoustic_ms,
+        transcription_ms,
+        parallel_media_ms,
+        scoring_ms,
+        coaching_ms,
+        ai_feedback["ai_source"],
+        persistence_ms,
+        total_ms,
+    )
 
     payload = db_eval.to_dict(include_audio_available=bool(kept_filepath and os.path.isfile(kept_filepath)))
-    # Include legacy flat aliases for seamless compatibility with existing tests/clients
     payload.update({
         "fluency_score": scored["fluency"],
         "clarity_score": scored["clarity"],
@@ -354,6 +398,18 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
         "suggestions": ai_feedback["suggestions"],
         "summary": ai_feedback["summary"],
         "ai_notice": ai_feedback.get("ai_notice", ""),
+        "timings": {
+            "decodeMs": decode_ms,
+            "acousticMs": acoustic_ms,
+            "transcriptionMs": transcription_ms,
+            "mediaAndTranscriptionMs": parallel_media_ms,
+            "scoringMs": scoring_ms,
+            "coachingMs": coaching_ms,
+            "persistenceMs": persistence_ms,
+            "totalMs": total_ms,
+            "whisperEngine": stt_result.get("engine", "unknown"),
+            "whisperModel": stt_result.get("model", settings.WHISPER_MODEL_NAME),
+        },
     })
     return payload
 

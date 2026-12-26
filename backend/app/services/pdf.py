@@ -12,7 +12,6 @@ NAVY = colors.HexColor("#0F172A")
 TEAL = colors.HexColor("#14B8A6")
 TEAL_DARK = colors.HexColor("#0F766E")
 VIOLET = colors.HexColor("#7C3AED")
-SLATE_900 = colors.HexColor("#0F172A")
 SLATE_700 = colors.HexColor("#334155")
 SLATE_500 = colors.HexColor("#64748B")
 SLATE_100 = colors.HexColor("#F1F5F9")
@@ -24,7 +23,16 @@ WARN_TXT = colors.HexColor("#92400E")
 def _esc(val: Any) -> str:
     if val is None:
         return ""
-    return escape(str(val))
+    text = str(val)
+    # Normalize glyphs missing from ReportLab's built-in Helvetica (WinAnsi) encoding
+    text = (
+        text.replace("\u2192", "->")
+        .replace("\u2265", ">=")
+        .replace("\u2264", "<=")
+        .replace("\u2014", " - ")
+        .replace("\u2013", "-")
+    )
+    return escape(text)
 
 
 def _format_mode(mode: str) -> str:
@@ -61,22 +69,24 @@ class BrandedCanvas(canvas.Canvas):
         self.setFillColor(TEAL)
         self.rect(0, 774, 180, 4, stroke=0, fill=1)
 
-        # Header text
+        # Header text positioned dynamically using exact rendered width (prevents overlap)
+        brand = "TALKNOVA AI"
         self.setFont("Helvetica-Bold", 8.5)
         self.setFillColor(NAVY)
-        self.drawString(50, 756, "TALKNOVA AI")
+        self.drawString(50, 756, brand)
+        brand_w = self.stringWidth(brand, "Helvetica-Bold", 8.5)
         self.setFont("Helvetica", 8.5)
         self.setFillColor(SLATE_500)
-        self.drawString(126, 756, "— Speech Intelligence & Communication Coaching Report")
+        self.drawString(50 + brand_w + 6, 756, "- Speech Intelligence & Communication Coaching Report")
         self.setStrokeColor(BORDER)
         self.setLineWidth(0.5)
-        self.line(50, 748, 562, 748)
+        self.line(50, 746, 562, 746)
 
         # Footer
         self.line(50, 50, 562, 50)
         self.setFont("Helvetica", 8)
         self.setFillColor(SLATE_500)
-        self.drawString(50, 36, "TalkNova AI · Measured metrics are deterministic; AI feedback source is explicitly labelled.")
+        self.drawString(50, 36, "TalkNova AI | Measured metrics are deterministic; AI feedback source is explicitly labelled.")
         self.drawRightString(562, 36, f"Page {self._pageNumber} of {total_pages}")
         self.restoreState()
 
@@ -86,9 +96,8 @@ def build_evaluation_pdf(
     historical_context: Optional[Dict[str, Any]] = None,
 ) -> io.BytesIO:
     """
-    Compiles a professionally styled multi-section PDF report with XML-safe escaping.
-    Includes scoring breakdown, acoustic metrics, transcript, coaching advice,
-    suggested exercises, and historical comparison when enough records exist.
+    Compiles a professionally styled multi-section PDF report with XML-safe escaping,
+    explicit paragraph leading, readable dark-header typography, and clean pagination.
     """
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -96,18 +105,146 @@ def build_evaluation_pdf(
         pagesize=letter,
         leftMargin=50,
         rightMargin=50,
-        topMargin=68,
-        bottomMargin=64,
+        topMargin=74,
+        bottomMargin=68,
     )
 
     styles = getSampleStyleSheet()
-    s_title = ParagraphStyle("Title", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=22, leading=26, textColor=NAVY, spaceAfter=4)
-    s_sub = ParagraphStyle("Sub", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, leading=13, textColor=SLATE_500, spaceAfter=14)
-    s_h2 = ParagraphStyle("H2", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12.5, leading=16, textColor=NAVY, spaceBefore=12, spaceAfter=6, keepWithNext=True)
-    s_body = ParagraphStyle("Body", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=13, textColor=SLATE_700, spaceAfter=5)
-    s_small = ParagraphStyle("Small", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=11, textColor=SLATE_500, spaceAfter=4)
-    s_bullet = ParagraphStyle("Bullet", parent=s_body, leftIndent=14, firstLineIndent=-9, spaceAfter=3.5)
-    s_notice = ParagraphStyle("Notice", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=8.5, leading=12, textColor=WARN_TXT)
+    s_title = ParagraphStyle(
+        "Title",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=21,
+        leading=26,
+        textColor=NAVY,
+        spaceAfter=5,
+    )
+    s_sub = ParagraphStyle(
+        "Sub",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=9,
+        leading=13,
+        textColor=SLATE_500,
+        spaceAfter=14,
+    )
+    s_h2 = ParagraphStyle(
+        "H2",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=12,
+        leading=16,
+        textColor=NAVY,
+        spaceBefore=14,
+        spaceAfter=6,
+        keepWithNext=True,
+    )
+    s_body = ParagraphStyle(
+        "Body",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=9,
+        leading=13.5,
+        textColor=SLATE_700,
+        spaceAfter=6,
+        splitLongWords=1,
+    )
+    s_small = ParagraphStyle(
+        "Small",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=7.8,
+        leading=11,
+        textColor=SLATE_500,
+        spaceBefore=4,
+        spaceAfter=6,
+        splitLongWords=1,
+    )
+    s_bullet = ParagraphStyle(
+        "Bullet",
+        parent=s_body,
+        leftIndent=14,
+        firstLineIndent=-9,
+        spaceAfter=4.5,
+    )
+    s_notice = ParagraphStyle(
+        "Notice",
+        parent=styles["Normal"],
+        fontName="Helvetica-BoldOblique",
+        fontSize=8.3,
+        leading=12,
+        textColor=WARN_TXT,
+        spaceAfter=0,
+    )
+    s_notice_ok = ParagraphStyle(
+        "NoticeOk",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8.3,
+        leading=12,
+        textColor=NAVY,
+        spaceAfter=0,
+    )
+
+    # Table-specific styles (zero extra spaceAfter, exact leading to prevent collisions)
+    s_th = ParagraphStyle(
+        "TH",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8.5,
+        leading=11.5,
+        textColor=colors.white,
+        spaceAfter=0,
+    )
+    s_cell = ParagraphStyle(
+        "Cell",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.1,
+        leading=11.5,
+        textColor=SLATE_700,
+        spaceAfter=0,
+        splitLongWords=1,
+    )
+    s_cell_bold = ParagraphStyle(
+        "CellBold",
+        parent=s_cell,
+        fontName="Helvetica-Bold",
+        textColor=NAVY,
+    )
+    s_cell_score = ParagraphStyle(
+        "CellScore",
+        parent=s_cell,
+        fontName="Helvetica-Bold",
+        textColor=TEAL_DARK,
+    )
+    s_kpi_label = ParagraphStyle(
+        "KpiLabel",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=6.8,
+        leading=9.5,
+        textColor=SLATE_500,
+        spaceAfter=2,
+    )
+    s_kpi_score = ParagraphStyle(
+        "KpiScore",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=17,
+        leading=21,
+        textColor=TEAL_DARK,
+        spaceAfter=0,
+    )
+    s_kpi_val = ParagraphStyle(
+        "KpiVal",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        leading=14,
+        textColor=NAVY,
+        spaceAfter=0,
+    )
 
     scores = eval_data.get("scores", {}) or {}
     metrics = eval_data.get("metrics", {}) or {}
@@ -121,7 +258,10 @@ def build_evaluation_pdf(
 
     # Cover / Header summary
     story.append(Paragraph("Speech Evaluation Report", s_title))
-    meta_line = f"{_esc(mode_label)} · {_esc(eval_data.get('date', ''))} · Session ID: {_esc(str(eval_data.get('id', ''))[:8])}"
+    meta_line = (
+        f"{_esc(mode_label)} &nbsp;|&nbsp; {_esc(eval_data.get('date', ''))} "
+        f"&nbsp;|&nbsp; Session ID: {_esc(str(eval_data.get('id', ''))[:8])}"
+    )
     story.append(Paragraph(meta_line, s_sub))
 
     if eval_data.get("promptText") or eval_data.get("topic"):
@@ -129,27 +269,28 @@ def build_evaluation_pdf(
         prompt_text = eval_data.get("promptText") or ""
         label_str = f"<b>Topic / Prompt:</b> {_esc(topic_text)}"
         if prompt_text and prompt_text != topic_text:
-            label_str += f" — {_esc(prompt_text)}"
-        prompt_tbl = Table([[Paragraph(label_str, s_body)]], colWidths=[512])
+            label_str += f" - {_esc(prompt_text)}"
+        prompt_tbl = Table([[Paragraph(label_str, s_cell)]], colWidths=[512])
         prompt_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, -1), SLATE_100),
             ("LEFTPADDING", (0, 0), (-1, -1), 10),
             ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-            ("TOPPADDING", (0, 0), (-1, -1), 7),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+            ("TOPPADDING", (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
             ("LINEBEFORE", (0, 0), (0, -1), 3, TEAL),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ]))
         story.append(prompt_tbl)
-        story.append(Spacer(1, 10))
+        story.append(Spacer(1, 12))
 
-    # Hero KPI Strip
+    # Hero KPI Strip (separate label & value Paragraphs so lines never collide)
     overall = int(scores.get("overall", 0))
     kpi_data = [
         [
-            Paragraph(f"<font size=7 color='#64748B'>OVERALL SCORE</font><br/><font size=18 color='#0F766E'><b>{overall}/100</b></font>", s_body),
-            Paragraph(f"<font size=7 color='#64748B'>CATEGORY</font><br/><font size=11 color='#0F172A'><b>{_esc(eval_data.get('performance_category', 'Average'))}</b></font>", s_body),
-            Paragraph(f"<font size=7 color='#64748B'>SPEAKING PACE</font><br/><font size=11 color='#0F172A'><b>{int(eval_data.get('wpm', 0))} WPM</b></font>", s_body),
-            Paragraph(f"<font size=7 color='#64748B'>DURATION / WORDS</font><br/><font size=11 color='#0F172A'><b>{float(eval_data.get('duration', 0)):.1f}s · {int(eval_data.get('wordCount', 0))}w</b></font>", s_body),
+            [Paragraph("OVERALL SCORE", s_kpi_label), Paragraph(f"{overall}/100", s_kpi_score)],
+            [Paragraph("CATEGORY", s_kpi_label), Paragraph(_esc(eval_data.get("performance_category", "Average")), s_kpi_val)],
+            [Paragraph("SPEAKING PACE", s_kpi_label), Paragraph(f"{int(eval_data.get('wpm', 0))} WPM", s_kpi_val)],
+            [Paragraph("DURATION / WORDS", s_kpi_label), Paragraph(f"{float(eval_data.get('duration', 0)):.1f}s | {int(eval_data.get('wordCount', 0))}w", s_kpi_val)],
         ]
     ]
     kpi_tbl = Table(kpi_data, colWidths=[128, 128, 128, 128])
@@ -159,51 +300,52 @@ def build_evaluation_pdf(
         ("INNERGRID", (0, 0), (-1, -1), 0.5, BORDER),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
     ]))
     story.append(kpi_tbl)
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 8))
 
     # Metric-Wise Breakdown Table
     story.append(Paragraph("Metric-Wise Score Breakdown", s_h2))
     weights = metrics.get("weights", {}) or {}
     metric_rows = [
         [
-            Paragraph("<b>Dimension</b>", s_body),
-            Paragraph("<b>Score</b>", s_body),
-            Paragraph("<b>Weight</b>", s_body),
-            Paragraph("<b>Key Measured Detail</b>", s_body),
+            Paragraph("Dimension", s_th),
+            Paragraph("Score", s_th),
+            Paragraph("Weight", s_th),
+            Paragraph("Key Measured Detail", s_th),
         ],
         [
             "Fluency",
             f"{int(scores.get('fluency', 0))}/100",
-            f"{int(round(weights.get('fluency', 0.22)*100))}%",
-            _esc((metrics.get("fluency") or {}).get("explanation", f"{eval_data.get('wpm', 0)} WPM, {eval_data.get('fillerCount', 0)} fillers")),
+            f"{int(round(weights.get('fluency', 0.22) * 100))}%",
+            (metrics.get("fluency") or {}).get("explanation", f"{eval_data.get('wpm', 0)} WPM, {eval_data.get('fillerCount', 0)} fillers"),
         ],
         [
             "Clarity",
             f"{int(scores.get('clarity', 0))}/100",
-            f"{int(round(weights.get('clarity', 0.22)*100))}%",
-            _esc((metrics.get("clarity") or {}).get("explanation", "Sentence structure and readability analysis.")),
+            f"{int(round(weights.get('clarity', 0.22) * 100))}%",
+            (metrics.get("clarity") or {}).get("explanation", "Sentence structure and readability analysis."),
         ],
         [
             "Vocabulary",
             f"{int(scores.get('vocabulary', 0))}/100",
-            f"{int(round(weights.get('vocabulary', 0.16)*100))}%",
-            _esc((metrics.get("vocabulary") or {}).get("explanation", "Word diversity and repetition check.")),
+            f"{int(round(weights.get('vocabulary', 0.16) * 100))}%",
+            (metrics.get("vocabulary") or {}).get("explanation", "Word diversity and repetition check."),
         ],
         [
             "Delivery (Audio)",
             f"{int(scores.get('delivery', 0))}/100" if (metrics.get("delivery") or {}).get("measured", acoustic.get("measured", False)) else "N/A",
-            f"{int(round(weights.get('delivery', 0.22)*100))}%" if weights.get("delivery") else "—",
-            _esc((metrics.get("delivery") or {}).get("explanation", "Acoustic delivery metrics from audio signal analysis.")),
+            f"{int(round(weights.get('delivery', 0.22) * 100))}%" if weights.get("delivery") else "-",
+            (metrics.get("delivery") or {}).get("explanation", "Acoustic delivery metrics from audio signal analysis."),
         ],
         [
             "Grammar",
             f"{int(scores.get('grammar', 0))}/100",
-            f"{int(round(weights.get('grammar', 0.18)*100))}%",
-            _esc((metrics.get("grammar") or {}).get("explanation", "Rule-based grammar and structure checks.")),
+            f"{int(round(weights.get('grammar', 0.18) * 100))}%",
+            (metrics.get("grammar") or {}).get("explanation", "Rule-based grammar and structure checks."),
         ],
     ]
     if scores.get("pronunciation") is not None:
@@ -211,78 +353,82 @@ def build_evaluation_pdf(
             "Pronunciation Proxy*",
             f"{int(scores['pronunciation'])}/100",
             "Info",
-            _esc((metrics.get("pronunciation") or {}).get("explanation", "ASR intelligibility proxy.")),
+            (metrics.get("pronunciation") or {}).get("explanation", "ASR intelligibility proxy."),
         ])
     if scores.get("content") is not None:
         metric_rows.append([
             "Content Structure*",
             f"{int(scores['content'])}/100",
             "Separate",
-            _esc("Evaluated separately from spoken communication quality."),
+            "Evaluated separately from spoken communication quality.",
         ])
 
-    # Wrap string cells in Paragraph for proper line wrapping
-    wrapped_rows = []
-    for r_idx, row in enumerate(metric_rows):
-        if r_idx == 0:
-            wrapped_rows.append(row)
-        else:
-            wrapped_rows.append([
-                Paragraph(f"<b>{_esc(row[0])}</b>", s_body),
-                Paragraph(f"<font color='#0F766E'><b>{_esc(row[1])}</b></font>", s_body),
-                Paragraph(_esc(row[2]), s_small),
-                Paragraph(row[3], s_small),
-            ])
+    wrapped_rows = [metric_rows[0]]
+    for row in metric_rows[1:]:
+        wrapped_rows.append([
+            Paragraph(_esc(row[0]), s_cell_bold),
+            Paragraph(_esc(row[1]), s_cell_score),
+            Paragraph(_esc(row[2]), s_cell),
+            Paragraph(_esc(row[3]), s_cell),
+        ])
 
-    m_tbl = Table(wrapped_rows, colWidths=[102, 58, 52, 300], repeatRows=1)
+    m_tbl = Table(wrapped_rows, colWidths=[106, 56, 54, 296], repeatRows=1, splitByRow=1)
     m_tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, SLATE_100]),
         ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
         ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 7),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
     ]))
     story.append(m_tbl)
-    story.append(Paragraph("*Pronunciation Proxy is an ASR-based intelligibility indicator (not phoneme-level forced alignment). Content Structure is scored independently from communication delivery.", s_small))
+    story.append(
+        Paragraph(
+            "*Pronunciation Proxy is an ASR-based intelligibility indicator (not phoneme-level forced alignment). "
+            "Content Structure is scored independently from communication delivery.",
+            s_small,
+        )
+    )
 
     # Acoustic Signals Table (only if measured)
     if acoustic.get("measured"):
         story.append(Paragraph("Acoustic Delivery Measurements (Audio Signal Analysis)", s_h2))
         ac_rows = [
             [
-                Paragraph("<b>Pitch Variation</b>", s_small),
-                Paragraph(f"{_esc(acoustic.get('pitchVariationLabel', 'N/A'))} ({acoustic.get('pitchMeanHz', '—')} Hz median)", s_small),
-                Paragraph("<b>Volume Consistency</b>", s_small),
-                Paragraph(f"{acoustic.get('volumeConsistencyScore', '—')}/100 ({_esc(acoustic.get('energyLabel', ''))})", s_small),
+                Paragraph("Pitch Variation", s_cell_bold),
+                Paragraph(f"{_esc(acoustic.get('pitchVariationLabel', 'N/A'))} ({_esc(acoustic.get('pitchMeanHz', '-'))} Hz median)", s_cell),
+                Paragraph("Volume Consistency", s_cell_bold),
+                Paragraph(f"{_esc(acoustic.get('volumeConsistencyScore', '-'))}/100 ({_esc(acoustic.get('energyLabel', ''))})", s_cell),
             ],
             [
-                Paragraph("<b>Speaking Ratio</b>", s_small),
-                Paragraph(f"{int(round(float(acoustic.get('speechRatio', 0))*100))}% voiced ({acoustic.get('speakingDurationSeconds', 0)}s)", s_small),
-                Paragraph("<b>Pauses</b>", s_small),
-                Paragraph(f"{acoustic.get('pauseCount', 0)} total · {acoustic.get('longPauseCount', 0)} long (≥1.2s)", s_small),
+                Paragraph("Speaking Ratio", s_cell_bold),
+                Paragraph(f"{int(round(float(acoustic.get('speechRatio', 0)) * 100))}% voiced ({_esc(acoustic.get('speakingDurationSeconds', 0))}s)", s_cell),
+                Paragraph("Pauses", s_cell_bold),
+                Paragraph(f"{_esc(acoustic.get('pauseCount', 0))} total | {_esc(acoustic.get('longPauseCount', 0))} long (&gt;=1.2s)", s_cell),
             ],
             [
-                Paragraph("<b>Rhythm Score</b>", s_small),
-                Paragraph(f"{acoustic.get('rhythmScore', '—')}/100", s_small),
-                Paragraph("<b>Audio Quality</b>", s_small),
-                Paragraph(f"{_esc(acoustic.get('audioQualityLabel', 'Good'))} · {acoustic.get('dynamicRangeDb', 0)} dB range", s_small),
+                Paragraph("Rhythm Score", s_cell_bold),
+                Paragraph(f"{_esc(acoustic.get('rhythmScore', '-'))}/100", s_cell),
+                Paragraph("Audio Quality", s_cell_bold),
+                Paragraph(f"{_esc(acoustic.get('audioQualityLabel', 'Good'))} | {_esc(acoustic.get('dynamicRangeDb', 0))} dB range", s_cell),
             ],
         ]
-        ac_tbl = Table(ac_rows, colWidths=[105, 151, 110, 146])
+        ac_tbl = Table(ac_rows, colWidths=[106, 150, 108, 148])
         ac_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, -1), SLATE_100),
             ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
             ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ]))
         story.append(ac_tbl)
+        story.append(Spacer(1, 6))
 
     # Historical Comparison (if available)
     if historical_context and historical_context.get("totalEvaluations", 0) >= 2:
@@ -306,12 +452,18 @@ def build_evaluation_pdf(
         if ai_source == "gemini"
         else "Source: Local Rule-Based Coaching Fallback (GEMINI_API_KEY unavailable or offline)"
     )
-    src_tbl = Table([[Paragraph(f"<b>{_esc(src_label)}</b>", s_notice if ai_source != "gemini" else s_small)]], colWidths=[512])
+    src_tbl = Table(
+        [[Paragraph(_esc(src_label), s_notice_ok if ai_source == "gemini" else s_notice)]],
+        colWidths=[512],
+    )
     src_tbl.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), WARN_BG if ai_source != "gemini" else SLATE_100),
+        ("BACKGROUND", (0, 0), (-1, -1), SLATE_100 if ai_source == "gemini" else WARN_BG),
+        ("BOX", (0, 0), (-1, -1), 0.5, BORDER if ai_source == "gemini" else WARN_TXT),
         ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
     story.append(src_tbl)
     story.append(Spacer(1, 8))
@@ -320,11 +472,11 @@ def build_evaluation_pdf(
     story.append(Paragraph(_esc(feedback.get("overallAssessment") or feedback.get("summary") or "No summary recorded."), s_body))
 
     def add_bullet_section(title: str, items: list, empty_text: str):
-        story.append(Paragraph(title, s_h2))
+        story.append(Paragraph(_esc(title), s_h2))
         if items:
             for item in items:
                 story.append(Paragraph(f"&bull; {_esc(item)}", s_bullet))
-        else:
+        elif empty_text:
             story.append(Paragraph(_esc(empty_text), s_small))
 
     add_bullet_section("Key Strengths", feedback.get("strengths") or [], "No strengths recorded.")
@@ -334,7 +486,7 @@ def build_evaluation_pdf(
     # Separate Interview/Presentation Content Feedback
     if content_fb and content_fb.get("feedback"):
         add_bullet_section(
-            f"Practice Content Structure ({content_fb.get('contentScore', 'N/A')}/100 — separate from communication score)",
+            f"Practice Content Structure ({content_fb.get('contentScore', 'N/A')}/100 - separate from communication score)",
             content_fb.get("feedback", []),
             "",
         )
@@ -343,25 +495,31 @@ def build_evaluation_pdf(
     corrections = feedback.get("sentenceCorrections") or []
     if corrections:
         story.append(Paragraph("Sentence-Level Corrections", s_h2))
-        corr_rows = [[Paragraph("<b>Original</b>", s_small), Paragraph("<b>Improved</b>", s_small), Paragraph("<b>Reason</b>", s_small)]]
+        corr_rows = [[
+            Paragraph("Original", s_th),
+            Paragraph("Improved", s_th),
+            Paragraph("Reason", s_th),
+        ]]
         for c in corrections[:6]:
             corr_rows.append([
-                Paragraph(_esc(c.get("original", "")), s_small),
-                Paragraph(_esc(c.get("corrected", "")), s_small),
-                Paragraph(_esc(c.get("reason", "")), s_small),
+                Paragraph(_esc(c.get("original", "")), s_cell),
+                Paragraph(_esc(c.get("corrected", "")), s_cell),
+                Paragraph(_esc(c.get("reason", "")), s_cell),
             ])
-        ct = Table(corr_rows, colWidths=[165, 185, 162], repeatRows=1)
+        ct = Table(corr_rows, colWidths=[164, 184, 164], repeatRows=1, splitByRow=1)
         ct.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), VIOLET),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, SLATE_100]),
             ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
             ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
         ]))
         story.append(ct)
+        story.append(Spacer(1, 6))
 
     # Vocabulary upgrades
     vocab_alts = feedback.get("vocabularyAlternatives") or []
@@ -370,7 +528,7 @@ def build_evaluation_pdf(
         for va in vocab_alts[:6]:
             alts_str = ", ".join(va.get("alternatives", []))
             tip = va.get("context_tip", "")
-            line = f"<b>{_esc(va.get('word', ''))}</b> → {_esc(alts_str)}"
+            line = f"<b>{_esc(va.get('word', ''))}</b> -&gt; {_esc(alts_str)}"
             if tip:
                 line += f" <font color='#64748B'>({_esc(tip)})</font>"
             story.append(Paragraph(f"&bull; {line}", s_bullet))
@@ -381,18 +539,36 @@ def build_evaluation_pdf(
         "Practice a short daily prompt focusing on your lowest-scoring dimension.",
     )
 
+    # Verbatim Transcript (paginates cleanly across pages instead of overflowing a single cell)
     story.append(Paragraph("Verbatim Transcript", s_h2))
-    transcript_safe = _esc(eval_data.get("transcript", "")).replace("\n", "<br/>")
-    t_box = Table([[Paragraph(f"<i>\"{transcript_safe}\"</i>", s_body)]], colWidths=[512])
-    t_box.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), SLATE_100),
-        ("BOX", (0, 0), (-1, -1), 0.5, BORDER),
-        ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-    ]))
-    story.append(t_box)
+    s_transcript = ParagraphStyle(
+        "TranscriptBox",
+        parent=s_body,
+        fontName="Helvetica-Oblique",
+        fontSize=8.8,
+        leading=13.5,
+        textColor=SLATE_700,
+        backColor=SLATE_100,
+        borderColor=BORDER,
+        borderWidth=0.5,
+        borderPadding=10,
+        spaceBefore=2,
+        spaceAfter=6,
+        splitLongWords=1,
+    )
+    transcript_raw = str(eval_data.get("transcript", "") or "").strip()
+    if transcript_raw:
+        # Split on blank lines/newlines so long transcripts can break naturally across pages
+        paragraphs = [p.strip() for p in transcript_raw.splitlines() if p.strip()]
+        if len(paragraphs) == 1:
+            story.append(Paragraph(f'"{_esc(paragraphs[0])}"', s_transcript))
+        else:
+            for idx, para in enumerate(paragraphs):
+                prefix = '"' if idx == 0 else ""
+                suffix = '"' if idx == len(paragraphs) - 1 else ""
+                story.append(Paragraph(f"{prefix}{_esc(para)}{suffix}", s_transcript))
+    else:
+        story.append(Paragraph("(No transcript recorded.)", s_small))
 
     doc.build(story, canvasmaker=BrandedCanvas)
     buffer.seek(0)

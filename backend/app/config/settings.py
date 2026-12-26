@@ -37,11 +37,13 @@ class Settings(BaseSettings):
 
     # Speech & AI Pipeline
     WHISPER_MODEL_NAME: str = "tiny"
+    WHISPER_ENGINE: str = "auto"  # "auto" (prefers faster-whisper), "faster_whisper", or "transformers"
+    WHISPER_COMPUTE_TYPE: str = "int8"  # CTranslate2 compute type for faster-whisper on CPU
     PRELOAD_WHISPER: bool = False
     MODEL_CACHE_DIR: str = "ai/models"
     GEMINI_API_KEY: str | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     GEMINI_MODEL: str = "gemini-3-flash-preview"
-    GEMINI_TIMEOUT_SECONDS: float = 15.0
+    GEMINI_TIMEOUT_SECONDS: float = 20.0
 
     # Configurable Scoring Weights (must sum to 1.0; normalized automatically if needed)
     WEIGHT_FLUENCY: float = 0.22

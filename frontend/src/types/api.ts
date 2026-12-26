@@ -179,6 +179,18 @@ export interface EvaluationRecord {
   performance_category: string;
   aiSource: 'gemini' | 'fallback';
   ai_notice?: string;
+  timings?: {
+    decodeMs: number;
+    acousticMs: number;
+    transcriptionMs: number;
+    mediaAndTranscriptionMs: number;
+    scoringMs: number;
+    coachingMs: number;
+    persistenceMs: number;
+    totalMs: number;
+    whisperEngine: string;
+    whisperModel: string;
+  };
   scores: EvaluationScores;
   metrics: EvaluationMetricsDetail;
   acoustic: AcousticMetrics;

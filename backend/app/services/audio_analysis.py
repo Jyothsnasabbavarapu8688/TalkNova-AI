@@ -1,21 +1,28 @@
 import logging
-from typing import Any, Dict, List, Tuple
+import os
+import shutil
+import subprocess
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
 
-def _load_mono_audio(filepath: str, target_sr: int = 16000) -> Tuple[np.ndarray, int]:
+def load_mono_audio(filepath: str, target_sr: int = 16000) -> Tuple[np.ndarray, int]:
     """
     Loads audio quickly via soundfile (WAV/FLAC/OGG) with linear resampling to target_sr.
     For compressed browser formats (WEBM/M4A/MP3), decodes via ffmpeg subprocess directly
-    (avoiding librosa/numba JIT stalls on cold starts). Raises a clear ValueError if ffmpeg
-    is unavailable on the host machine.
+    (FFMPEG_PATH -> system PATH -> optional imageio-ffmpeg binary).
     """
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"Audio file not found: {filepath}")
+    if os.path.getsize(filepath) == 0:
+        raise ValueError("Empty audio file. Please upload or record valid speech.")
+
     try:
         import soundfile as sf
         data, sr = sf.read(filepath, dtype="float32", always_2d=True)
-        mono = np.mean(data, axis=1)
+        mono = np.mean(data, axis=1).astype(np.float32)
         if sr != target_sr and len(mono) > 1 and sr > 0:
             new_len = max(1, int(round(len(mono) * target_sr / sr)))
             x_old = np.linspace(0.0, 1.0, len(mono), endpoint=False)
@@ -24,9 +31,6 @@ def _load_mono_audio(filepath: str, target_sr: int = 16000) -> Tuple[np.ndarray,
             sr = target_sr
         return mono, int(sr)
     except Exception as sf_exc:
-        import os
-        import shutil
-        import subprocess
         ffmpeg_bin = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg")
         if not ffmpeg_bin:
             try:
@@ -55,6 +59,10 @@ def _load_mono_audio(filepath: str, target_sr: int = 16000) -> Tuple[np.ndarray,
             raise ValueError(f"Unable to decode compressed audio file via FFmpeg: {err_msg or 'invalid stream'}") from sf_exc
         mono = np.frombuffer(proc.stdout, dtype=np.float32).copy()
         return mono, int(target_sr)
+
+
+# Backwards-compatible internal alias
+_load_mono_audio = load_mono_audio
 
 
 def _frame_rms(y: np.ndarray, frame_length: int = 1024, hop_length: int = 512) -> np.ndarray:
@@ -105,55 +113,74 @@ def _estimate_f0_autocorr(
     frame_length: int = 1024,
     hop_length: int = 512,
 ) -> np.ndarray:
-    """Fast FFT autocorrelation F0 pitch estimator (pure NumPy, deterministic, zero JIT latency)."""
+    """Vectorized batched FFT autocorrelation F0 pitch estimator (deterministic, zero Python frame loop)."""
     if len(y) < frame_length:
         return np.array([], dtype=np.float32)
 
     min_lag = max(1, int(sr / fmax))
     max_lag = min(frame_length - 1, int(sr / fmin))
-    window = np.hanning(frame_length).astype(np.float32)
-    n_fft = 1 << int(np.ceil(np.log2(frame_length * 2)))
+    if min_lag >= max_lag:
+        return np.array([], dtype=np.float32)
 
-    energy = _frame_rms(y, frame_length=frame_length, hop_length=hop_length)
-    energy_thresh = max(0.01, float(np.mean(energy)) * 0.45)
-
-    pitches: List[float] = []
     num_frames = 1 + (len(y) - frame_length) // hop_length
-    for idx in range(num_frames):
-        if energy[idx] < energy_thresh:
-            continue
-        start = idx * hop_length
-        frame = y[start : start + frame_length]
-        frame = (frame - np.mean(frame)) * window
-        spec = np.fft.rfft(frame, n=n_fft)
-        acf = np.fft.irfft(spec * np.conj(spec), n=n_fft)[: max_lag + 1]
-        if acf[0] <= 1e-8:
-            continue
-        norm_acf = acf / acf[0]
-        search = norm_acf[min_lag : max_lag + 1]
-        if len(search) == 0:
-            continue
-        peak_offset = int(np.argmax(search))
-        peak_val = float(search[peak_offset])
-        # Voicing confidence threshold
-        if peak_val >= 0.42:
-            lag = min_lag + peak_offset
-            freq = sr / lag
-            if 70.0 <= freq <= 380.0:
-                pitches.append(freq)
-    return np.array(pitches, dtype=np.float32)
+    if num_frames <= 0:
+        return np.array([], dtype=np.float32)
+
+    # Ensure contiguous float32 view for strided framing
+    y_c = np.ascontiguousarray(y, dtype=np.float32)
+    strides = (y_c.strides[0] * hop_length, y_c.strides[0])
+    all_frames = np.lib.stride_tricks.as_strided(y_c, shape=(num_frames, frame_length), strides=strides)
+
+    energy = np.sqrt(np.mean(all_frames.astype(np.float64) ** 2, axis=1)).astype(np.float32)
+    energy_thresh = max(0.01, float(np.mean(energy)) * 0.45)
+    active_mask = energy >= energy_thresh
+    if not np.any(active_mask):
+        return np.array([], dtype=np.float32)
+
+    active_frames = all_frames[active_mask].astype(np.float32, copy=True)
+    active_frames -= np.mean(active_frames, axis=1, keepdims=True)
+    window = np.hanning(frame_length).astype(np.float32)
+    active_frames *= window
+
+    n_fft = 1 << int(np.ceil(np.log2(frame_length * 2)))
+    spec = np.fft.rfft(active_frames, n=n_fft, axis=1)
+    acf = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, : max_lag + 1]
+
+    acf0 = acf[:, 0]
+    valid_energy = acf0 > 1e-8
+    if not np.any(valid_energy):
+        return np.array([], dtype=np.float32)
+
+    norm_acf = acf[valid_energy] / acf0[valid_energy, None]
+    search = norm_acf[:, min_lag : max_lag + 1]
+    peak_offsets = np.argmax(search, axis=1)
+    peak_vals = search[np.arange(len(search)), peak_offsets]
+
+    voiced_mask = peak_vals >= 0.42
+    if not np.any(voiced_mask):
+        return np.array([], dtype=np.float32)
+
+    lags = min_lag + peak_offsets[voiced_mask]
+    freqs = (sr / lags).astype(np.float32)
+    return freqs[(freqs >= 70.0) & (freqs <= 380.0)]
 
 
-def analyze_audio_acoustics(filepath: str) -> Dict[str, Any]:
+def analyze_audio_acoustics(
+    filepath: str,
+    preloaded_audio: Optional[Tuple[np.ndarray, int]] = None,
+) -> Dict[str, Any]:
     """
     Extracts real acoustic delivery metrics directly from the audio waveform.
-    Uses pure NumPy signal processing (SoundFile fast-path + Librosa decode fallback for compressed codecs).
+    Accepts optional preloaded (y, sr) tuple to avoid decoding the same file twice.
     Never fabricates values when audio is too short or unvoiced.
     """
     try:
-        y, sr = _load_mono_audio(filepath, target_sr=16000)
+        if preloaded_audio is not None:
+            y, sr = preloaded_audio
+        else:
+            y, sr = load_mono_audio(filepath, target_sr=16000)
     except Exception as exc:
-        logger.warning("Acoustic analysis could not load audio '%s': %s", filepath, exc)
+        logger.warning("Acoustic analysis could not load audio '%s': %s", os.path.basename(filepath), exc)
         return {
             "measured": False,
             "reason": "Unable to decode audio signal for acoustic inspection.",
@@ -221,7 +248,7 @@ def analyze_audio_acoustics(filepath: str) -> Dict[str, Any]:
     else:
         rhythm_score = 65
 
-    # 3. Pitch Variation (F0 via fast FFT autocorrelation on up to first 90s)
+    # 3. Pitch Variation (F0 via vectorized FFT autocorrelation on up to first 90s)
     pitch_mean_hz: float | None = None
     pitch_std_hz: float | None = None
     pitch_range_hz: float | None = None

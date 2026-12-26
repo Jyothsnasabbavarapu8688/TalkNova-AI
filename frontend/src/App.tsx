@@ -210,7 +210,14 @@ export default function App() {
             </span>
           </div>
           <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-            Coach: {geminiReady ? 'Gemini AI' : 'Local Rules Fallback'}
+            Coach:{' '}
+            {apiStatus === 'checking'
+              ? '...'
+              : apiStatus === 'offline'
+              ? 'Unavailable'
+              : geminiReady
+              ? 'Gemini AI'
+              : 'Local Rules Fallback'}
           </div>
         </div>
       </aside>

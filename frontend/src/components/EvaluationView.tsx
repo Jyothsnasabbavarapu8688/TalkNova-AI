@@ -49,10 +49,13 @@ export function EvaluationView({
 
   const [processing, setProcessing] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'uploading' | 'analyzing' | 'done'>('idle');
+  const [elapsedSec, setElapsedSec] = useState(0);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const elapsedTimerRef = useRef<number | null>(null);
+  const submitLockRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -68,6 +71,7 @@ export function EvaluationView({
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      if (elapsedTimerRef.current) window.clearInterval(elapsedTimerRef.current);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (audioCtxRef.current) audioCtxRef.current.close().catch(() => {});
       if (previewUrl) URL.revokeObjectURL(previewUrl);
@@ -206,10 +210,16 @@ export function EvaluationView({
   };
 
   const runAnalysis = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || submitLockRef.current || processing || isRecording) return;
+    submitLockRef.current = true;
     setError(null);
     setProcessing(true);
+    setElapsedSec(0);
     setPhase('uploading');
+    const startedAt = Date.now();
+    elapsedTimerRef.current = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
     try {
       const uploadRes = await api.uploadAudio(selectedFile);
       setPhase('analyzing');
@@ -220,7 +230,8 @@ export function EvaluationView({
         retainAudio,
       });
       setPhase('done');
-      onNotify('success', 'Speech evaluation complete.');
+      const totalSec = result.timings?.totalMs ? ` in ${(result.timings.totalMs / 1000).toFixed(1)}s` : '';
+      onNotify('success', `Speech evaluation complete${totalSec}.`);
       onComplete(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Speech evaluation failed.';
@@ -228,6 +239,11 @@ export function EvaluationView({
       onNotify('error', msg);
       setPhase('idle');
     } finally {
+      if (elapsedTimerRef.current) {
+        window.clearInterval(elapsedTimerRef.current);
+        elapsedTimerRef.current = null;
+      }
+      submitLockRef.current = false;
       setProcessing(false);
     }
   };
@@ -507,12 +523,12 @@ export function EvaluationView({
           <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
             {phase === 'uploading' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--teal)' }}>
-                <Loader2 size={14} className="spin" /> Uploading audio securely...
+                <Loader2 size={14} className="spin" /> Uploading audio ({elapsedSec}s)...
               </span>
             )}
             {phase === 'analyzing' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--violet-light)' }}>
-                <Loader2 size={14} className="spin" /> Running acoustic analysis, Whisper STT, scoring &amp; coaching...
+                <Loader2 size={14} className="spin" /> Decoding, transcribing, scoring &amp; coaching ({elapsedSec}s elapsed)...
               </span>
             )}
             {phase === 'done' && (

@@ -245,39 +245,12 @@ async def generate_coach_feedback(
     if prompt_text:
         mode_context += f"\nPrompt/Topic: \"{prompt_text}\""
 
-    prompt = f"""You are TalkNova AI, a senior executive communication coach.
-Analyze ONLY the speaker's actual transcript and measured metrics below.
-Never invent quotes, facts, or metrics not present in the input. Do NOT modify or contradict the numeric scores.
-
+    prompt = f"""Executive speech coach. Analyze ONLY the transcript and metrics below. Do not invent quotes or alter scores.
 {mode_context}
+TRANSCRIPT: \"\"\"{transcript}\"\"\"
+METRICS: overall={scores.get('overall',0)}({category}) fluency={scores.get('fluency',0)} wpm={fluency_m.get('wpm',0)} fillers={fluency_m.get('fillerCount',0)} {fluency_m.get('fillerBreakdown',{})} long_pauses={fluency_m.get('longPauseCount',0)} clarity={scores.get('clarity',0)} avg_sent={clarity_m.get('avgSentenceLength',0)} run_ons={clarity_m.get('runOnSentenceCount',0)} vocab={scores.get('vocabulary',0)} uniq={vocab_m.get('uniqueRatioPercent',0)}% basic={[b['word'] for b in vocab_m.get('basicWords',[])[:5]]} delivery={scores.get('delivery','N/A')} pitch={delivery_m.get('pitchVariationLabel','N/A')} energy={delivery_m.get('energyLabel','N/A')} vol={delivery_m.get('volumeConsistencyScore','N/A')} grammar={scores.get('grammar',0)} flags={grammar_m.get('issueCount',0)}
 
-TRANSCRIPT:
-\"\"\"{transcript}\"\"\"
-
-MEASURED METRICS (DO NOT CHANGE):
-- Overall: {scores.get('overall', 0)}/100 ({category})
-- Fluency: {scores.get('fluency', 0)}/100 | WPM: {fluency_m.get('wpm', 0)} | Fillers: {fluency_m.get('fillerCount', 0)} ({fluency_m.get('fillerBreakdown', {})}) | Long pauses: {fluency_m.get('longPauseCount', 0)}
-- Clarity: {scores.get('clarity', 0)}/100 | Avg sentence len: {clarity_m.get('avgSentenceLength', 0)} words | Run-ons: {clarity_m.get('runOnSentenceCount', 0)}
-- Vocabulary: {scores.get('vocabulary', 0)}/100 | Unique ratio: {vocab_m.get('uniqueRatioPercent', 0)}% | Basic repeated: {[b['word'] for b in vocab_m.get('basicWords', [])[:5]]}
-- Delivery (audio acoustics): {scores.get('delivery', 'N/A')}/100 | Pitch: {delivery_m.get('pitchVariationLabel', 'N/A')} | Energy: {delivery_m.get('energyLabel', 'N/A')} | Volume consistency: {delivery_m.get('volumeConsistencyScore', 'N/A')}
-- Grammar: {scores.get('grammar', 0)}/100 | Rule-based flags: {grammar_m.get('issueCount', 0)}
-
-Return ONLY valid JSON matching this exact structure (no markdown fences, no commentary):
-{{
-  "overall_assessment": "2-3 sentence specific assessment referencing actual speech habits.",
-  "summary": "Concise 2 sentence executive summary.",
-  "strengths": ["specific strength 1", "specific strength 2"],
-  "improvements": ["specific weakness 1", "specific weakness 2"],
-  "suggestions": ["actionable tip 1", "actionable tip 2", "actionable tip 3"],
-  "sentence_corrections": [
-    {{"original": "exact snippet from transcript", "corrected": "improved version", "reason": "why it is clearer"}}
-  ],
-  "vocabulary_alternatives": [
-    {{"word": "basic/overused word from transcript", "alternatives": ["stronger word 1", "stronger word 2"], "context_tip": "brief usage note"}}
-  ],
-  "natural_rewrites": ["a more natural, concise rewrite of one key sentence or idea from the transcript"],
-  "practice_recommendations": ["targeted drill 1", "targeted drill 2"]
-}}"""
+Return JSON only with keys: overall_assessment (2-3 sentences), summary (<=2 sentences), strengths (string[]), improvements (string[]), suggestions (string[]), sentence_corrections ({{original,corrected,reason}}[]), vocabulary_alternatives ({{word,alternatives[],context_tip}}[]), natural_rewrites (string[]), practice_recommendations (string[])."""
 
     model_name = settings.GEMINI_MODEL or "gemini-3-flash-preview"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
@@ -285,12 +258,17 @@ Return ONLY valid JSON matching this exact structure (no markdown fences, no com
         "Content-Type": "application/json",
         "x-goog-api-key": resolved_key,
     }
+    gen_config: Dict[str, Any] = {
+        "temperature": 0.35,
+        "responseMimeType": "application/json",
+    }
+    if model_name.startswith("gemini-3"):
+        # Suppress hidden reasoning tokens (benchmarked: 751 -> 0 thought tokens, faster structured JSON).
+        gen_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.35,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_config,
     }
 
     try:
