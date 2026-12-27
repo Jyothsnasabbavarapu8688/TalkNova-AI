@@ -44,24 +44,57 @@ LANGUAGE_ISO_MAP = {
 }
 
 
+def _get_container_memory_limit_mb() -> Optional[int]:
+    """Reads Linux cgroup v2/v1 container memory limit in MB, if constrained."""
+    for cgroup_path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        try:
+            with open(cgroup_path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if not raw or raw == "max":
+                continue
+            limit_bytes = int(raw)
+            # Ignore kernel sentinel values representing "unlimited"
+            if limit_bytes > 0 and limit_bytes < (1 << 50):
+                return limit_bytes // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _load_faster_whisper(model_name: str):
     # Reduce OpenMP spin-wait contention on Windows hybrid P/E-core CPUs.
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    short_name = model_name.replace("openai/whisper-", "").strip() or "tiny"
+    mem_limit_mb = _get_container_memory_limit_mb()
     cpu_threads = max(1, min(4, (os.cpu_count() or 4)))
+
+    if mem_limit_mb is not None and mem_limit_mb < 1024:
+        cpu_threads = 1
+        if short_name not in {"tiny", "tiny.en"}:
+            logger.warning(
+                "Container memory limit is %d MB; using faster-whisper 'tiny' instead of '%s' to prevent OOM crashes.",
+                mem_limit_mb,
+                short_name,
+            )
+            short_name = "tiny"
+
     os.environ.setdefault("OMP_NUM_THREADS", str(cpu_threads))
     from faster_whisper import WhisperModel
 
-    short_name = model_name.replace("openai/whisper-", "").strip() or "small"
     compute_type = (settings.WHISPER_COMPUTE_TYPE or "int8").strip()
     download_root = settings.MODEL_CACHE_DIR if settings.MODEL_CACHE_DIR else None
     if download_root:
         os.makedirs(download_root, exist_ok=True)
 
     logger.info(
-        "Loading faster-whisper model '%s' on CPU (compute_type=%s, threads=%d)...",
+        "Loading faster-whisper model '%s' on CPU (compute_type=%s, threads=%d, mem_limit_mb=%s)...",
         short_name,
         compute_type,
         cpu_threads,
+        mem_limit_mb,
     )
     model = WhisperModel(
         short_name,

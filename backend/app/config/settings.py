@@ -1,7 +1,13 @@
+import logging
 import os
+import re
 from typing import List
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+_GEMINI_MODEL_RE = re.compile(r"^gemini-[a-zA-Z0-9._-]+$")
 
 
 class Settings(BaseSettings):
@@ -65,6 +71,23 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return v.strip().lower() in {"1", "true", "yes", "on", "debug"}
         return False
+
+    @field_validator("GEMINI_MODEL", mode="before")
+    @classmethod
+    def validate_gemini_model(cls, v):
+        if not isinstance(v, str):
+            return DEFAULT_GEMINI_MODEL
+        cleaned = v.strip()
+        if cleaned.startswith("models/"):
+            cleaned = cleaned[len("models/"):]
+        if not cleaned or not _GEMINI_MODEL_RE.fullmatch(cleaned):
+            logger.warning(
+                "Invalid GEMINI_MODEL '%s'; falling back to '%s'.",
+                cleaned or "(empty)",
+                DEFAULT_GEMINI_MODEL,
+            )
+            return DEFAULT_GEMINI_MODEL
+        return cleaned
 
     @property
     def cors_origins_list(self) -> List[str]:

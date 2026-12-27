@@ -21,7 +21,17 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 export const apiUrl = (path: string) => `${API_BASE}${path}`;
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(path), init);
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), init);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        'Unable to reach the TalkNova AI backend server. It may be waking up or restarting — please try again in a moment.'
+      );
+    }
+    throw err;
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {

@@ -238,7 +238,7 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupted or unsupported audio file.")
     decode_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    # 2. Acoustic analysis & 3. Whisper STT run concurrently off the asyncio event loop reusing decoded waveform
+    # 2. Acoustic analysis then 3. Whisper STT (sequentially to minimize peak RAM on constrained hosts)
     def _timed_call(fn, *args):
         ts = time.perf_counter()
         out = fn(*args)
@@ -246,9 +246,11 @@ async def analyze_speech(request: AnalyzeRequest, db: AsyncSession = Depends(get
 
     t_media0 = time.perf_counter()
     try:
-        (acoustic_data, acoustic_ms), (stt_result, transcription_ms) = await asyncio.gather(
-            asyncio.to_thread(_timed_call, analyze_audio_acoustics, target_file, preloaded_audio),
-            asyncio.to_thread(_timed_call, transcribe_audio, target_file, request.language, preloaded_audio),
+        acoustic_data, acoustic_ms = await asyncio.to_thread(
+            _timed_call, analyze_audio_acoustics, target_file, preloaded_audio
+        )
+        stt_result, transcription_ms = await asyncio.to_thread(
+            _timed_call, transcribe_audio, target_file, request.language, preloaded_audio
         )
     except ValueError as exc:
         if not retain_audio:

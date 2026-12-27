@@ -345,6 +345,24 @@ class TestTalkNovaBackend(unittest.TestCase):
         # Clean up second record
         self.client.delete(f"/api/v1/history/{created_ids[1]}")
 
+    # 9. Production config guardrails (GEMINI_MODEL sanitization & low-memory Whisper selection)
+    def test_09_gemini_model_validation_and_low_mem_whisper(self):
+        from backend.app.config.settings import DEFAULT_GEMINI_MODEL, Settings
+        from backend.app.services.speech import _load_faster_whisper
+
+        self.assertEqual(Settings.validate_gemini_model("ai/models"), DEFAULT_GEMINI_MODEL)
+        self.assertEqual(Settings.validate_gemini_model("  "), DEFAULT_GEMINI_MODEL)
+        self.assertEqual(Settings.validate_gemini_model("models/gemini-2.5-flash"), "gemini-2.5-flash")
+        self.assertEqual(Settings.validate_gemini_model("gemini-3-flash-preview"), "gemini-3-flash-preview")
+
+        mock_model = MagicMock()
+        with patch("backend.app.services.speech._get_container_memory_limit_mb", return_value=512), \
+             patch("faster_whisper.WhisperModel", return_value=mock_model) as mock_cls:
+            _, model_id = _load_faster_whisper("small")
+        self.assertEqual(model_id, "faster-whisper/tiny")
+        self.assertEqual(mock_cls.call_args.args[0], "tiny")
+        self.assertEqual(mock_cls.call_args.kwargs["cpu_threads"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
